@@ -1,5 +1,5 @@
 import crypto from "crypto";
-import { eq, desc } from "drizzle-orm";
+import { eq, desc, sql } from "drizzle-orm";
 import { db } from "../../db/index.js";
 import {
   ordersTable,
@@ -22,6 +22,13 @@ import { DEFAULT_SHIPPING_SETTINGS, STORE_UPI, buildUpiUri } from "../../config/
 import { triggerStorefrontRevalidation } from "../../lib/revalidate.js";
 
 export class AdminService {
+  private async invalidateOrderCaches(): Promise<void> {
+    await Promise.all([
+      cache.delByPrefixes(["admin:orders:list:"]),
+      cache.del("admin:payments:overview"),
+    ]);
+  }
+
   async listOrders(params?: { status?: string; limit?: number; offset?: number }) {
     const limit = params?.limit || 50;
     const offset = params?.offset || 0;
@@ -73,7 +80,7 @@ export class AdminService {
       .returning();
 
     logger.info(`Admin updated order #${updated.orderNumber} status to [${updated.status}], payment [${updated.paymentStatus}]`);
-    await cache.del("admin:orders:list:all:50:0", "admin:payments:overview");
+    await this.invalidateOrderCaches();
     return updated;
   }
 
@@ -109,7 +116,7 @@ export class AdminService {
       .returning();
 
     logger.info(`Admin verified payment for order #${updated.orderNumber}: paymentStatus=[${newPaymentStatus}], status=[${newStatus}]`);
-    await cache.del("admin:orders:list:all:50:0", "admin:payments:overview");
+    await this.invalidateOrderCaches();
 
     // Auto-book Borzo delivery if enabled in Shipping & Borzo settings
     if (newPaymentStatus === "paid" && !updated.courierTrackingNumber) {
@@ -219,12 +226,36 @@ export class AdminService {
       .where(eq(ordersTable.id, orderId))
       .returning();
 
-    await cache.del("admin:orders:list:all:50:0", "admin:payments:overview");
+    await this.invalidateOrderCaches();
     return { borzo, order: updated };
   }
 
   async getPaymentReceivingOverview() {
-    const allOrders = await db.select().from(ordersTable).orderBy(desc(ordersTable.createdAt));
+    const cacheKey = "admin:payments:overview";
+    const cached = await cache.get<any>(cacheKey);
+    if (cached) return cached;
+
+    const [aggregatedOrders, recentTransactions, recentAuditLogs] = await Promise.all([
+      db
+        .select({
+          paymentMethod: ordersTable.paymentMethod,
+          paymentStatus: ordersTable.paymentStatus,
+          count: sql<number>`count(*)::int`,
+          totalAmount: sql<string>`coalesce(sum(${ordersTable.total}), 0)`,
+        })
+        .from(ordersTable)
+        .groupBy(ordersTable.paymentMethod, ordersTable.paymentStatus),
+      db
+        .select()
+        .from(paymentTransactionsTable)
+        .orderBy(desc(paymentTransactionsTable.createdAt))
+        .limit(20),
+      db
+        .select()
+        .from(pollingAuditLogsTable)
+        .orderBy(desc(pollingAuditLogsTable.createdAt))
+        .limit(10),
+    ]);
 
     let totalPaidInr = 0;
     let pendingVerificationInr = 0;
@@ -232,41 +263,28 @@ export class AdminService {
     const paymentMethodCounts = { upi: 0, cod: 0, online: 0 };
     const paymentStatusCounts = { pending: 0, paid: 0, failed: 0, refunded: 0 };
 
-    for (const order of allOrders) {
-      const orderTotal = Number(order.total) || 0;
-      const method = (order.paymentMethod || "upi").toLowerCase() as keyof typeof paymentMethodCounts;
-      const pStatus = (order.paymentStatus || "pending").toLowerCase() as keyof typeof paymentStatusCounts;
+    for (const row of aggregatedOrders) {
+      const rowCount = Number(row.count) || 0;
+      const rowTotal = Number(row.totalAmount) || 0;
+      const method = (row.paymentMethod || "upi").toLowerCase() as keyof typeof paymentMethodCounts;
+      const pStatus = (row.paymentStatus || "pending").toLowerCase() as keyof typeof paymentStatusCounts;
 
       if (paymentMethodCounts[method] !== undefined) {
-        paymentMethodCounts[method]++;
+        paymentMethodCounts[method] += rowCount;
       }
       if (paymentStatusCounts[pStatus] !== undefined) {
-        paymentStatusCounts[pStatus]++;
+        paymentStatusCounts[pStatus] += rowCount;
       }
 
       if (pStatus === "paid") {
-        totalPaidInr += orderTotal;
+        totalPaidInr += rowTotal;
       } else if (pStatus === "pending") {
-        pendingVerificationInr += orderTotal;
-        pendingVerificationCount++;
+        pendingVerificationInr += rowTotal;
+        pendingVerificationCount += rowCount;
       }
     }
 
-    // Recent payment transactions (e.g. PhonePe or gateway)
-    const recentTransactions = await db
-      .select()
-      .from(paymentTransactionsTable)
-      .orderBy(desc(paymentTransactionsTable.createdAt))
-      .limit(20);
-
-    // Recent polling audit logs
-    const recentAuditLogs = await db
-      .select()
-      .from(pollingAuditLogsTable)
-      .orderBy(desc(pollingAuditLogsTable.createdAt))
-      .limit(10);
-
-    return {
+    const overview = {
       storeUpi: {
         payeeName: STORE_UPI.payeeName,
         vpa: STORE_UPI.vpa,
@@ -284,6 +302,9 @@ export class AdminService {
       recentTransactions,
       recentAuditLogs,
     };
+
+    await cache.set(cacheKey, overview, 30);
+    return overview;
   }
 
   async upsertProduct(input: z.infer<typeof upsertProductSchema>) {
@@ -330,17 +351,19 @@ export class AdminService {
     // Clear existing variants if updating
     await db.delete(productVariantsTable).where(eq(productVariantsTable.productId, productId));
 
-    for (const v of input.variants) {
-      await db.insert(productVariantsTable).values({
-        id: v.id || `var_${crypto.randomUUID()}`,
-        productId,
-        title: v.title,
-        availableForSale: v.availableForSale,
-        quantityAvailable: v.quantityAvailable,
-        price: v.price.toFixed(2),
-        compareAtPrice: v.compareAtPrice ? v.compareAtPrice.toFixed(2) : null,
-        currency: "INR",
-      });
+    if (input.variants.length > 0) {
+      await db.insert(productVariantsTable).values(
+        input.variants.map((v) => ({
+          id: v.id || `var_${crypto.randomUUID()}`,
+          productId,
+          title: v.title,
+          availableForSale: v.availableForSale,
+          quantityAvailable: v.quantityAvailable,
+          price: v.price.toFixed(2),
+          compareAtPrice: v.compareAtPrice ? v.compareAtPrice.toFixed(2) : null,
+          currency: "INR",
+        })),
+      );
     }
 
     const collectionIdsToLink = new Set<string>(input.collectionIds || []);
@@ -350,26 +373,27 @@ export class AdminService {
 
     if (collectionIdsToLink.size > 0) {
       await db.delete(collectionProductsTable).where(eq(collectionProductsTable.productId, productId));
-      for (const colId of collectionIdsToLink) {
-        await db
-          .insert(collectionProductsTable)
-          .values({ collectionId: colId, productId, sortOrder: 0 })
-          .onConflictDoNothing();
-      }
+      await db
+        .insert(collectionProductsTable)
+        .values([...collectionIdsToLink].map((colId) => ({ collectionId: colId, productId, sortOrder: 0 })))
+        .onConflictDoNothing();
     }
 
     // Invalidate Redis product cache
     await productsService.invalidateCache(input.handle);
 
     // Trigger instant storefront revalidation webhook
-    triggerStorefrontRevalidation([
-      "/",
-      "/products",
-      "/collections/earrings",
-      "/collections/necklaces",
-      "/collections/new-arrivals",
-      `/products/${input.handle}`,
-    ]).catch((err) => logger.warn("[REVALIDATE] async failure", err));
+    triggerStorefrontRevalidation(
+      [
+        "/",
+        "/products",
+        "/collections/earrings",
+        "/collections/necklaces",
+        "/collections/new-arrivals",
+        `/products/${input.handle}`,
+      ],
+      ["products", "collections"],
+    ).catch((err) => logger.warn("[REVALIDATE] async failure", err));
 
     return productsService.getProductByHandle(input.handle);
   }
@@ -387,14 +411,17 @@ export class AdminService {
     await productsService.invalidateCache(existing.handle);
 
     // Trigger instant storefront revalidation webhook
-    triggerStorefrontRevalidation([
-      "/",
-      "/products",
-      "/collections/earrings",
-      "/collections/necklaces",
-      "/collections/new-arrivals",
-      `/products/${existing.handle}`,
-    ]).catch((err) => logger.warn("[REVALIDATE] async failure", err));
+    triggerStorefrontRevalidation(
+      [
+        "/",
+        "/products",
+        "/collections/earrings",
+        "/collections/necklaces",
+        "/collections/new-arrivals",
+        `/products/${existing.handle}`,
+      ],
+      ["products", "collections"],
+    ).catch((err) => logger.warn("[REVALIDATE] async failure", err));
 
     logger.info(`Product ${existing.handle} marked inactive`);
     return { success: true, message: "Product deactivated successfully" };
