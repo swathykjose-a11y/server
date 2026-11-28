@@ -259,12 +259,25 @@ export class ProductsService {
     return formatted;
   }
 
-  async invalidateCache(handle?: string): Promise<void> {
-    await cache.flush();
-    if (handle) {
-      await cache.del(`product:handle:${handle.toLowerCase()}`);
+  async invalidateCache(handles?: string | string[]): Promise<void> {
+    const prefixes = ["products:list:", "collection:handle:", "search:"];
+    const handleList = Array.isArray(handles)
+      ? handles.filter(Boolean)
+      : handles
+        ? [handles]
+        : [];
+
+    if (handleList.length === 0) {
+      prefixes.push("product:handle:");
     }
-    logger.info(`Product cache flushed completely for handle: ${handle || "all"}`);
+
+    await Promise.all([
+      cache.delByPrefixes(prefixes),
+      handleList.length > 0
+        ? cache.del(...handleList.map((h) => `product:handle:${h.toLowerCase()}`))
+        : Promise.resolve(),
+    ]);
+    logger.info(`Product cache invalidated for handles: ${handleList.join(", ") || "all"}`);
   }
 }
 
