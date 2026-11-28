@@ -11,6 +11,7 @@ import { cmsService } from "../cms/cms.service.js";
 import { logger } from "../../lib/logger.js";
 import { AppError } from "../../middlewares/error-handler.js";
 import { orderViewToken } from "../../lib/auth.js";
+import { triggerStorefrontRevalidation } from "../../lib/revalidate.js";
 import {
   DEFAULT_SHIPPING_SETTINGS,
   STORE_UPI,
@@ -122,19 +123,21 @@ export class OrdersService {
 
       createdOrder = inserted;
 
-      for (const item of priced.lines) {
-        await db.insert(orderItemsTable).values({
-          id: `item_${crypto.randomUUID()}`,
-          orderId: createdOrder.id,
-          productId: item.productId,
-          productTitle: item.productTitle,
-          productHandle: item.productHandle,
-          variantId: item.variantId,
-          variantTitle: item.variantTitle,
-          price: item.price.toFixed(2),
-          quantity: item.quantity,
-          imageUrl: item.imageUrl,
-        });
+      if (priced.lines.length > 0) {
+        await db.insert(orderItemsTable).values(
+          priced.lines.map((item) => ({
+            id: `item_${crypto.randomUUID()}`,
+            orderId: createdOrder.id,
+            productId: item.productId,
+            productTitle: item.productTitle,
+            productHandle: item.productHandle,
+            variantId: item.variantId,
+            variantTitle: item.variantTitle,
+            price: item.price.toFixed(2),
+            quantity: item.quantity,
+            imageUrl: item.imageUrl,
+          })),
+        );
       }
     } catch (err) {
       await this.releaseInventory(reserved).catch((releaseErr) =>
@@ -145,13 +148,20 @@ export class OrdersService {
 
     // Sync parent product totalInventory & invalidate Redis caches
     const affectedProductIds = [...new Set(priced.lines.map((l) => l.productId))];
+    const affectedHandles = [...new Set(priced.lines.map((l) => l.productHandle))];
     await this.syncProductInventoryTotals(affectedProductIds).catch((err) =>
       logger.warn("Failed to sync product inventory totals", err),
     );
     await Promise.allSettled([
-      productsService.invalidateCache(),
-      cache.del("admin:orders:list:all:50:0", "admin:payments:overview"),
+      productsService.invalidateCache(affectedHandles),
+      cache.delByPrefixes(["admin:orders:list:"]),
+      cache.del("admin:payments:overview"),
     ]);
+
+    triggerStorefrontRevalidation(
+      ["/", "/products", ...affectedHandles.map((h) => `/products/${h}`)],
+      ["products", "collections"],
+    ).catch(() => {});
 
     logger.info(`Order #${orderNumber} created for UPI payment of ₹${priced.total.toFixed(0)}`);
 
