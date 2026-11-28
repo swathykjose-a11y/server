@@ -12,6 +12,8 @@ import { verifyPassword, generateAdminToken, verifyAdminToken, safeEqual, type A
 import { clientAddress, rateLimitMiddleware } from "../../middlewares/rate-limit.js";
 import { cloudinaryService } from "../../lib/cloudinary.js";
 import { borzoService } from "../../lib/borzo.js";
+import { triggerStorefrontRevalidation } from "../../lib/revalidate.js";
+import { logger } from "../../lib/logger.js";
 
 export const adminRouter = new Hono<{
   Variables: {
@@ -146,6 +148,9 @@ adminRouter.post("/cms/:section", async (c) => {
   const section = c.req.param("section");
   const body = await c.req.json();
   await cmsService.updateSectionData(section, body);
+  triggerStorefrontRevalidation(["/", "/cart", "/checkout"], ["cms"]).catch((err) =>
+    logger.warn("[REVALIDATE] CMS async failure", err),
+  );
   return c.json({ success: true, message: `CMS section ${section} updated successfully` });
 });
 
