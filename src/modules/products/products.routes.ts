@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import { zValidator } from "@hono/zod-validator";
 import { productsService } from "./products.service.js";
 import { getProductsQuerySchema, searchProductsQuerySchema } from "./products.schema.js";
+import { applyCatalogCacheHeaders } from "../../lib/cache-headers.js";
 
 export const productsRouter = new Hono();
 
@@ -9,6 +10,7 @@ export const productsRouter = new Hono();
 productsRouter.get("/", zValidator("query", getProductsQuerySchema), async (c) => {
   const query = c.req.valid("query");
   const result = await productsService.getProducts(query);
+  applyCatalogCacheHeaders(c, 30, 120);
   return c.json(result);
 });
 
@@ -16,6 +18,7 @@ productsRouter.get("/", zValidator("query", getProductsQuerySchema), async (c) =
 productsRouter.get("/search", zValidator("query", searchProductsQuerySchema), async (c) => {
   const { q, limit } = c.req.valid("query");
   const products = await productsService.search(q, limit);
+  applyCatalogCacheHeaders(c, 15, 60, 120);
   return c.json({ products });
 });
 
@@ -28,5 +31,6 @@ productsRouter.get("/:handle", async (c) => {
     return c.json({ success: false, error: { code: "NOT_FOUND", message: "Product not found" } }, 404);
   }
 
+  applyCatalogCacheHeaders(c, 30, 120);
   return c.json(product);
 });
