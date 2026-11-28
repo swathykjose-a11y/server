@@ -81,7 +81,13 @@ export function createApp(): Hono {
 
   app.use("*", requestIdMiddleware);
   app.use("*", requestLoggerMiddleware);
-  app.use("/api/*", rateLimitMiddleware({ limit: 300, windowSeconds: 60 }));
+  // Rate-limit mutating & admin API routes; keep public GET catalog/CMS fast without Redis INCR overhead
+  app.use("/api/*", async (c, next) => {
+    if (c.req.method === "GET" && !c.req.path.startsWith("/api/admin")) {
+      return next();
+    }
+    return rateLimitMiddleware({ limit: 300, windowSeconds: 60 })(c, next);
+  });
 
   const serverStartTime = Date.now();
 
