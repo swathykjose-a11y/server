@@ -119,7 +119,9 @@ export class AdminService {
           const booked = await this.bookBorzoForOrder(orderId);
           return booked.order;
         } catch (err) {
-          logger.warn(`Auto Borzo booking skipped/failed for order #${updated.orderNumber}`, err);
+          logger.warn(`Auto Borzo booking skipped/failed for order #${updated.orderNumber}`, {
+            error: err instanceof Error ? err.message : String(err),
+          });
         }
       }
     }
