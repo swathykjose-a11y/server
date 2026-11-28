@@ -42,6 +42,16 @@ class MemoryCacheFallback {
     return count;
   }
 
+  async delByPrefixes(prefixes: string[]): Promise<number> {
+    let count = 0;
+    for (const k of this.store.keys()) {
+      if (prefixes.some((p) => k.startsWith(p))) {
+        if (this.store.delete(k)) count++;
+      }
+    }
+    return count;
+  }
+
   async incr(key: string): Promise<number> {
     const entry = this.store.get(key);
     const expired = Boolean(entry?.expiresAt && Date.now() > entry.expiresAt);
@@ -139,6 +149,34 @@ export class DistributedCacheService {
     }
   }
 
+  async delByPrefixes(prefixes: string[]): Promise<void> {
+    if (prefixes.length === 0) return;
+    const client = this.getClient();
+    try {
+      if (client) {
+        let cursor = "0";
+        const keysToDelete: string[] = [];
+        for (let step = 0; step < 10; step++) {
+          const [nextCursor, batch] = await client.scan(cursor, { count: 200 });
+          for (const k of batch) {
+            if (prefixes.some((p) => k.startsWith(p))) {
+              keysToDelete.push(k);
+            }
+          }
+          cursor = String(nextCursor);
+          if (cursor === "0") break;
+        }
+        if (keysToDelete.length > 0) {
+          await client.del(...keysToDelete);
+        }
+      } else {
+        await this.memoryFallback!.delByPrefixes(prefixes);
+      }
+    } catch (err) {
+      logger.error(`Redis prefix DEL error for prefixes: ${prefixes.join(", ")}`, err);
+    }
+  }
+
   async flush(): Promise<void> {
     const client = this.getClient();
     try {
@@ -184,12 +222,13 @@ export class DistributedCacheService {
     const client = this.getClient();
     try {
       if (client) {
-        const count = await client.incr(key);
-        if (count === 1) {
+        const [count, ttl] = await client
+          .pipeline()
+          .incr(key)
+          .ttl(key)
+          .exec<[number, number]>();
+        if (count === 1 || ttl < 0) {
           await client.expire(key, windowSeconds);
-        } else {
-          const ttl = await client.ttl(key);
-          if (ttl < 0) await client.expire(key, windowSeconds);
         }
         const remaining = Math.max(0, limit - count);
         return {
