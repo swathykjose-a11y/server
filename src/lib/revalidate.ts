@@ -1,7 +1,10 @@
 import { env } from "../config/env.js";
 import { logger } from "./logger.js";
 
-export async function triggerStorefrontRevalidation(paths?: string[]): Promise<boolean> {
+export async function triggerStorefrontRevalidation(
+  paths?: string[],
+  tags?: string[],
+): Promise<boolean> {
   const secret = process.env.REVALIDATION_SECRET || env.REVALIDATION_SECRET;
   if (!secret) {
     logger.warn("[REVALIDATE] REVALIDATION_SECRET not configured, skipping on-demand revalidation");
@@ -27,7 +30,10 @@ export async function triggerStorefrontRevalidation(paths?: string[]): Promise<b
         "Content-Type": "application/json",
         Authorization: `Bearer ${secret}`,
       },
-      body: JSON.stringify({ paths: targetPaths }),
+      body: JSON.stringify({
+        paths: targetPaths,
+        ...(tags && tags.length > 0 ? { tags } : {}),
+      }),
     });
 
     if (res.ok) {
