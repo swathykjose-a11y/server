@@ -3,13 +3,15 @@ import { initSentry } from "./config/sentry.js";
 import { reloadEnv } from "./config/env.js";
 
 let app: ReturnType<typeof createApp> | null = null;
+let envInitialized = false;
 
 export default {
   async fetch(request: Request, envBindings: Record<string, string>, ctx?: any) {
     try {
-      if (envBindings) {
+      if (envBindings && !envInitialized) {
         Object.assign(process.env, envBindings);
         reloadEnv();
+        envInitialized = true;
       }
       if (!app) {
         try {
