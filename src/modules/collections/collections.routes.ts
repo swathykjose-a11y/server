@@ -1,11 +1,13 @@
 import { Hono } from "hono";
 import { collectionsService } from "./collections.service.js";
+import { applyCatalogCacheHeaders } from "../../lib/cache-headers.js";
 
 export const collectionsRouter = new Hono();
 
 // GET /api/collections (List all collections)
 collectionsRouter.get("/", async (c) => {
   const collections = await collectionsService.getCollections();
+  applyCatalogCacheHeaders(c);
   return c.json(collections);
 });
 
@@ -18,5 +20,6 @@ collectionsRouter.get("/:handle", async (c) => {
     return c.json({ success: false, error: { code: "NOT_FOUND", message: "Collection not found" } }, 404);
   }
 
+  applyCatalogCacheHeaders(c);
   return c.json(collection);
 });
