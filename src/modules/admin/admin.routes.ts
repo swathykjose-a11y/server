@@ -11,6 +11,7 @@ import { adminsTable } from "../../db/schema/index.js";
 import { verifyPassword, generateAdminToken, verifyAdminToken, safeEqual, type AdminTokenPayload } from "../../lib/auth.js";
 import { clientAddress, rateLimitMiddleware } from "../../middlewares/rate-limit.js";
 import { cloudinaryService } from "../../lib/cloudinary.js";
+import { borzoService } from "../../lib/borzo.js";
 
 export const adminRouter = new Hono<{
   Variables: {
@@ -184,6 +185,29 @@ adminRouter.post("/orders/:id/verify-payment", zValidator("json", verifyPaymentS
   const input = c.req.valid("json");
   const updated = await adminService.verifyOrderPayment(id, input);
   return c.json({ success: true, order: updated });
+});
+
+// GET /api/admin/borzo/status
+adminRouter.get("/borzo/status", async (c) => {
+  return c.json({
+    success: true,
+    configured: borzoService.isConfigured(),
+    environment: process.env.BORZO_ENV || env.BORZO_ENV || "test",
+  });
+});
+
+// POST /api/admin/orders/:id/borzo/calculate
+adminRouter.post("/orders/:id/borzo/calculate", async (c) => {
+  const id = c.req.param("id");
+  const quote = await adminService.calculateBorzoForOrder(id);
+  return c.json({ success: true, quote });
+});
+
+// POST /api/admin/orders/:id/borzo/book
+adminRouter.post("/orders/:id/borzo/book", async (c) => {
+  const id = c.req.param("id");
+  const result = await adminService.bookBorzoForOrder(id);
+  return c.json({ success: true, ...result });
 });
 
 

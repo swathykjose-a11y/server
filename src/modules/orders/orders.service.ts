@@ -7,10 +7,15 @@ import { emailService } from "../../lib/resend.js";
 import { sendFreeAdminPhoneAlert } from "../../lib/notify.js";
 import { cache } from "../../lib/redis.js";
 import { productsService } from "../products/products.service.js";
+import { cmsService } from "../cms/cms.service.js";
 import { logger } from "../../lib/logger.js";
 import { AppError } from "../../middlewares/error-handler.js";
 import { orderViewToken } from "../../lib/auth.js";
-import { FREE_SHIPPING_MIN_INR, SHIPPING_FEE_INR, STORE_UPI, buildUpiUri } from "../../config/store-payment.js";
+import {
+  DEFAULT_SHIPPING_SETTINGS,
+  STORE_UPI,
+  buildUpiUri,
+} from "../../config/store-payment.js";
 
 export class OrdersService {
   /**
@@ -218,7 +223,10 @@ export class OrdersService {
     });
 
     const subtotal = lines.reduce((sum, line) => sum + line.price * line.quantity, 0);
-    const shippingFee = subtotal >= FREE_SHIPPING_MIN_INR ? 0 : SHIPPING_FEE_INR;
+    const shippingData = await cmsService.getSectionData("shipping").catch(() => null);
+    const freeAbove = Number(shippingData?.freeDeliveryAbove ?? DEFAULT_SHIPPING_SETTINGS.freeDeliveryAbove);
+    const baseFee = Number(shippingData?.deliveryFee ?? DEFAULT_SHIPPING_SETTINGS.deliveryFee);
+    const shippingFee = subtotal > freeAbove ? 0 : baseFee;
     return { lines, subtotal, shippingFee, total: subtotal + shippingFee };
   }
 

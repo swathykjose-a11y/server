@@ -15,8 +15,10 @@ import { productsService } from "../products/products.service.js";
 import { collectionsService } from "../collections/collections.service.js";
 import { logger } from "../../lib/logger.js";
 import { cache } from "../../lib/redis.js";
+import { borzoService } from "../../lib/borzo.js";
+import { cmsService } from "../cms/cms.service.js";
 import { AppError } from "../../middlewares/error-handler.js";
-import { STORE_UPI, buildUpiUri } from "../../config/store-payment.js";
+import { DEFAULT_SHIPPING_SETTINGS, STORE_UPI, buildUpiUri } from "../../config/store-payment.js";
 import { triggerStorefrontRevalidation } from "../../lib/revalidate.js";
 
 export class AdminService {
@@ -108,7 +110,115 @@ export class AdminService {
 
     logger.info(`Admin verified payment for order #${updated.orderNumber}: paymentStatus=[${newPaymentStatus}], status=[${newStatus}]`);
     await cache.del("admin:orders:list:all:50:0", "admin:payments:overview");
+
+    // Auto-book Borzo delivery if enabled in Shipping & Borzo settings
+    if (newPaymentStatus === "paid" && !updated.courierTrackingNumber) {
+      const shipping = await cmsService.getSectionData("shipping").catch(() => null);
+      if (shipping?.borzoEnabled && shipping?.borzoAutoBookOnVerify && borzoService.isConfigured()) {
+        try {
+          const booked = await this.bookBorzoForOrder(orderId);
+          return booked.order;
+        } catch (err) {
+          logger.warn(`Auto Borzo booking skipped/failed for order #${updated.orderNumber}`, err);
+        }
+      }
+    }
+
     return updated;
+  }
+
+  private async getBorzoOrderContext(orderId: string) {
+    const [order] = await db.select().from(ordersTable).where(eq(ordersTable.id, orderId)).limit(1);
+    if (!order) {
+      throw new AppError("Order not found", 404, "ORDER_NOT_FOUND");
+    }
+
+    const shipping = await cmsService.getSectionData("shipping").catch(() => null);
+    const pickupAddress = String(shipping?.borzoPickupAddress || "").trim();
+    if (!pickupAddress) {
+      throw new AppError(
+        "Set your store pickup address in CMS → Delivery & Borzo Settings first.",
+        400,
+        "PICKUP_ADDRESS_REQUIRED",
+      );
+    }
+
+    const pickupName = String(shipping?.borzoPickupName || DEFAULT_SHIPPING_SETTINGS.borzoPickupName);
+    const pickupPhone = String(shipping?.borzoPickupPhone || DEFAULT_SHIPPING_SETTINGS.borzoPickupPhone);
+    const vehicleTypeId = Number(shipping?.borzoVehicleTypeId || DEFAULT_SHIPPING_SETTINGS.borzoVehicleTypeId);
+
+    const dropoffAddress = [
+      order.addressLine1,
+      order.addressLine2,
+      order.city,
+      order.state,
+      order.postalCode,
+      order.country,
+    ]
+      .filter(Boolean)
+      .join(", ");
+
+    return {
+      order,
+      pickupAddress,
+      pickupName,
+      pickupPhone,
+      vehicleTypeId,
+      dropoffAddress,
+      dropoffName: `${order.customerFirstName} ${order.customerLastName}`.trim(),
+      dropoffPhone: order.customerPhone,
+      matter: `Jewelry - Order #${order.orderNumber}`,
+    };
+  }
+
+  async calculateBorzoForOrder(orderId: string) {
+    const ctx = await this.getBorzoOrderContext(orderId);
+    return borzoService.calculateOrder({
+      matter: ctx.matter,
+      pickupAddress: ctx.pickupAddress,
+      pickupPhone: ctx.pickupPhone,
+      pickupName: ctx.pickupName,
+      dropoffAddress: ctx.dropoffAddress,
+      dropoffPhone: ctx.dropoffPhone,
+      dropoffName: ctx.dropoffName,
+      clientOrderId: ctx.order.orderNumber,
+      vehicleTypeId: ctx.vehicleTypeId,
+    });
+  }
+
+  async bookBorzoForOrder(orderId: string) {
+    const ctx = await this.getBorzoOrderContext(orderId);
+    const borzo = await borzoService.createOrder({
+      matter: ctx.matter,
+      pickupAddress: ctx.pickupAddress,
+      pickupPhone: ctx.pickupPhone,
+      pickupName: ctx.pickupName,
+      dropoffAddress: ctx.dropoffAddress,
+      dropoffPhone: ctx.dropoffPhone,
+      dropoffName: ctx.dropoffName,
+      clientOrderId: ctx.order.orderNumber,
+      vehicleTypeId: ctx.vehicleTypeId,
+    });
+
+    const borzoNote = `[Borzo #${borzo.borzoOrderName} • ₹${borzo.deliveryFeeAmount}]`;
+    const mergedNotes = ctx.order.notes
+      ? `${ctx.order.notes} ${borzoNote}`
+      : borzoNote;
+
+    const [updated] = await db
+      .update(ordersTable)
+      .set({
+        status: ctx.order.status === "pending" ? "confirmed" : ctx.order.status,
+        courierTrackingNumber: borzo.borzoOrderId ? String(borzo.borzoOrderId) : ctx.order.courierTrackingNumber,
+        courierTrackingUrl: borzo.trackingUrl || ctx.order.courierTrackingUrl,
+        notes: mergedNotes,
+        updatedAt: new Date(),
+      })
+      .where(eq(ordersTable.id, orderId))
+      .returning();
+
+    await cache.del("admin:orders:list:all:50:0", "admin:payments:overview");
+    return { borzo, order: updated };
   }
 
   async getPaymentReceivingOverview() {

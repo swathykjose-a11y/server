@@ -33,6 +33,10 @@ const envSchema = z.object({
   CALLMEBOT_PHONE: z.string().optional(),
   CALLMEBOT_API_KEY: z.string().optional(),
 
+  // Borzo Business API v1.8
+  BORZO_AUTH_TOKEN: z.string().optional(),
+  BORZO_ENV: z.enum(["test", "production"]).default("test"),
+
   // Cloudinary Image Storage — required only for admin uploads
   CLOUDINARY_CLOUD_NAME: z.string().default(""),
   CLOUDINARY_API_KEY: z.string().default(""),
